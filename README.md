@@ -1,53 +1,93 @@
 # Energy-Gated Activation Addition (EGAA)
 
-## What EGAA is
+EGAA is a lightweight method for steering AI language models without retraining them. It finds the small group of internal neurons tied to a specific behavior, filters out general grammar neurons and weak noise, and adjusts only what matters. It can also fold those changes directly into the model so it runs at full normal speed.
 
-EGAA is a method. It changes how a language model writes. It does not retrain the model.
+*Experiments and deeper analysis of this method are underway*
 
-A language model is a computer program. It reads text and writes an answer. It learns from large amounts of text before you use it.
+## How it works
 
-The model has internal settings. These settings steer what it writes. EGAA changes a few of these settings. The model itself stays the same.
+EGAA steers a language model's behavior in three steps without retraining it.
 
-The name has three parts:
+1. **Stage 0 — Filter out grammar neurons (optional, recommended).** Runs ordinary text through the model and masks neurons that fire on almost every word so steering does not break basic writing quality. Results are cached per model, corpus, and settings.
+* `n_chunks`: Number of text sections sampled from your corpus.
+* `kappa`: How strongly a neuron must fire on a word to count as active.
+* `threshold`: Share of words a neuron must fire on to be masked (e.g., `0.90` = 90%).
 
-- Energy means how strongly an internal setting reacts.
-- Gated means only strong changes pass a test.
-- Activation addition means adding a small change to the model's internal state.
 
-## What EGAA can do
+2. **Stage 1 — Pick the behavior neurons.** Compares model reactions on your `positive` (wanted) and `negative` (unwanted) prompt lists, skips the masked neurons from Stage 0, and ranks the rest by difference.
+* `selection_mode`:
+* `static`: Always keeps a fixed percentage of top-ranked neurons.
+* `dynamic`: Keeps a neuron only if its change beats `tau` times the layer's normal activity, up to the percentage cap.
 
-- It can follow a behavior or a style. You show it with two groups of example requests. One group shows the behavior you want. The other group shows the behavior you do not want.
-- At strength zero, EGAA changes nothing. The model writes as it did before.
-- It keeps normal language quality. It does not break the way the model writes.
-- Each request in a group can use its own strength.
-- It can store the change inside the model. Then it needs no extra work while the model writes.
-- It uses no fixed rules. It uses no text filters. It uses no hard-coded answers.
 
-## How EGAA works
+* `fraction`: Percentage of neurons to keep (maximum cap in `dynamic` mode).
+* `tau`: Minimum activity bar for `dynamic` mode. Higher values keep fewer neurons and skip weak layers.
+* `scope`: Applies `fraction` inside each layer (`"per_layer"`) or across the whole model (`"global"`).
+* `active_layers`: Restricts which layers are allowed to be modified.
 
-EGAA works in three steps.
 
-1. Find the always-on settings. EGAA reads normal sample text. It marks the settings that are active almost all the time. These settings help the model write fluent text. You can remove them from the change. This keeps the writing natural.
+3. **Stage 2 — Apply the steering shift.** Adds the scaled difference to the selected neurons during generation.
+* `alpha`: Steering strength. `0` makes no change, positive values push toward `positive`, negative values pull toward `negative`.
+* `row_alphas`: Lets you pass a different `alpha` for each prompt in the same batch.
+* `fold_bias`: Writes the shift directly into the model weights for normal-speed generation without runtime hooks. Call `restore_bias` afterward to undo it.
 
-2. Find the direction. You give two groups of requests. One group shows the wanted behavior. The other group shows the unwanted behavior. EGAA compares the internal activity of both groups. It keeps the biggest differences. This set of differences is the direction. There are two ways to choose it. Static choice keeps an exact share of the settings. A share is a fixed part of all the settings. Dynamic choice first drops weak differences. It uses a strength test against the model's normal activity level. The normal activity level is how much the model usually reacts. Then dynamic choice keeps no more than the allowed share. If no difference passes the test, it keeps none.
+## Example
 
-3. Apply the direction. EGAA uses one strength control. Zero changes nothing. A positive strength moves the model toward the first group. A negative strength moves it away. You can apply the change while the model writes. Or you can store it inside one part of the model.
+Replace the placeholder paths with your own model, prompt lists, and plain-text corpus.
 
-## What is in this project
+```python
+from pathlib import Path
+from egaa import calibration, corpus, model, prompts, steering
 
-This project holds only two things. The folder `egaa/` holds the core code. This file, `README.md`, explains the method.
+llm, tokenizer = model.load_model("/path/to/model")
+pos = prompts.load_prompts("/path/to/positive.txt")
+neg = prompts.load_prompts("/path/to/negative.txt")
+chunks = corpus.chunk_corpus(Path("/path/to/corpus.txt").read_text(encoding="utf-8"), n_chunks=20)
 
-The project has no built-in requests. It has no sample text. It has no model files. It has no fixed file paths. It has no saved setups. The caller gives every input. The caller also chooses where every output goes.
+# Stage 0: mask grammar neurons (optional)
+universal, _, _ = calibration.compute_universal_masks(
+    llm, tokenizer, chunks, kappa=0.5, threshold=0.90
+)
 
-## What you need
+# Stage 1: find behavior neurons
+result = calibration.calibrate(
+    llm, tokenizer, pos, neg,
+    universal_masks=universal,
+    selection_mode="dynamic",
+    fraction=0.01,
+    tau=0.5,
+)
 
-- Python 3.13 or newer. Python is a free programming language.
-- PyTorch, Transformers, and Accelerate. These are free Python tools. They run language models.
-- A model on your computer. Or the name of a model to download. A model is the program that reads and writes text.
+# Stage 2: steer per prompt in one batch
+rows = steering.generate_rows_with_count(
+    llm, tokenizer,
+    ["Write a short reply.", "Write a short reply."],
+    max_new_tokens=80,
+    gammas=result["gammas"],
+    row_alphas=[0.0, 0.5],
+)
 
-## Short notes
+```
 
-- EGAA writes text in groups. One request must give the same result as that request inside a larger group.
-- The two ways to choose the direction and the strength are inputs. The caller sets them.
-- A saved setup file stores the settings that were found and the direction. It also has a short description file that people can read.
-- The project uses the MIT License.
+For hook-free generation at normal speed, call `state = folding.fold_bias(llm, result["gammas"], alpha)` before generating and `folding.restore_bias(llm, state)` afterward.
+
+## Requirements
+
+* Python 3.13 or newer.
+* PyTorch, Transformers (v5 API), and Accelerate.
+* Your own model (local folder path or Hugging Face model ID), UTF-8 prompt files (one prompt per line), and a plain-text sample file.
+
+## Limitations and behavior
+
+* **Tuning required:** Quality depends on the model, prompt lists, corpus, selection settings, and `alpha`. High or poorly tuned `alpha` values can break coherence or cause repetition. Test on held-out prompts before fixing a value.
+* **Stage 0 is not a guarantee:** Masking high-frequency neurons reduces interference with basic writing quality, but it does not prevent degraded output when pushed too hard.
+* **No-op at zero:** `alpha = 0` adds nothing. If every prompt in a batch uses `alpha = 0`, no steering hooks are registered.
+* **Shared batch path:** All generation runs through `generate_batch` with left-padding so a prompt produces the same output alone or inside a batch.
+* **Minimal scope:** EGAA does not include dataset downloaders, evaluation suites, or safety filters.
+
+
+---
+
+## License
+
+[MIT License](LICENSE)
